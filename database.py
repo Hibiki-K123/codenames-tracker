@@ -578,7 +578,6 @@ def save_today_matches(records: list[dict[str, Any]]) -> None:
         )
     _post_action("save_today_matches", {"records": clean_records})
 
-
 def load_latest_capture() -> dict[str, Any] | None:
     data = _fetch_all_from_gas()
     cap = data.get("latest_capture")
