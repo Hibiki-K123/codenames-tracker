@@ -1,6 +1,5 @@
 from datetime import datetime
 import json
-from pathlib import Path
 from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
@@ -14,14 +13,14 @@ from database import (
     get_all_known_player_names,
     init_db,
     insert_match,
+    load_latest_capture,
     load_matches,
     load_player_aliases,
+    load_today_matches,
+    save_today_matches,
 )
 from recognizer import analyze_match_text, analyze_result_image
 
-BASE_DIR = Path(__file__).resolve().parent
-CAPTURE_FILE = BASE_DIR / "latest_capture.json"
-TODAY_MATCHES_FILE = BASE_DIR / "today_matches.json"
 JST = ZoneInfo("Asia/Tokyo")
 
 st.set_page_config(
@@ -33,27 +32,18 @@ init_db()
 
 
 def _load_today_matches_from_disk() -> list[dict]:
-    if not TODAY_MATCHES_FILE.exists():
-        return []
     try:
-        data = json.loads(TODAY_MATCHES_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            return [item for item in data if isinstance(item, dict)]
-        if isinstance(data, dict) and isinstance(data.get("matches"), list):
-            return [item for item in data["matches"] if isinstance(item, dict)]
+        records = load_today_matches()
+        if isinstance(records, list):
+            return [item for item in records if isinstance(item, dict)]
     except Exception:
         pass
     return []
 
 
 def _save_today_matches_to_disk(records: list[dict]) -> None:
-    try:
-        TODAY_MATCHES_FILE.write_text(
-            json.dumps(records, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception:
-        pass
+    clean_list = [item for item in (records or []) if isinstance(item, dict)]
+    save_today_matches(clean_list)
 
 
 def _clear_participant_widget_keys() -> None:
@@ -138,10 +128,8 @@ def _apply_analysis_to_state(res: dict) -> None:
 
 
 def _load_latest_capture() -> dict | None:
-    if not CAPTURE_FILE.exists():
-        return None
     try:
-        return json.loads(CAPTURE_FILE.read_text(encoding="utf-8"))
+        return load_latest_capture()
     except Exception:
         return None
 
@@ -923,7 +911,6 @@ if not df.empty:
                 target_id = match_labels[selected_label]
                 delete_match(target_id)
 
-                # 当日分（session_state と today_matches.json）からも該当試合を削除
                 st.session_state["today_matches"] = [
                     rec
                     for rec in st.session_state.get("today_matches", [])
@@ -942,6 +929,8 @@ if not df.empty:
         )
         if st.button("全戦績を削除する", type="secondary", disabled=not confirm_all, key="btn_del_all"):
             delete_all_matches()
+            st.session_state["today_matches"] = []
+            _save_today_matches_to_disk([])
             st.success("すべての戦績データを削除しました。")
             st.rerun()
 

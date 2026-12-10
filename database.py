@@ -521,3 +521,74 @@ def calc_summary() -> dict[str, Any]:
         "player_df": player_df,
         "player_total_games": player_total_games,
     }
+
+def load_today_matches() -> list[dict[str, Any]]:
+    data = _fetch_all_from_gas()
+    raw_today = data.get("today_matches") or []
+    if not isinstance(raw_today, list) or not raw_today:
+        return []
+
+    records: list[dict[str, Any]] = []
+    for r in raw_today:
+        if not isinstance(r, dict):
+            continue
+        rec = _normalize_match_dict(r)
+        src_id = _dict_val(r, ["source_match_id"], None)
+        try:
+            rec["source_match_id"] = int(src_id) if src_id is not None and str(src_id).strip() != "" else None
+        except Exception:
+            rec["source_match_id"] = None
+        rec["added_at"] = str(_dict_val(r, ["added_at"], "") or "")
+        records.append(rec)
+    return records
+
+
+def save_today_matches(records: list[dict[str, Any]]) -> None:
+    clean_records: list[dict[str, Any]] = []
+    for r in records or []:
+        if not isinstance(r, dict):
+            continue
+        parts = _parse_participants(_dict_val(r, ["participants", "participants_json", "参加者"], []))
+        ass_flag = _parse_assassin_flag(_dict_val(r, ["黒カード決着", "assassin_triggered"], False))
+        ass_team = str(_dict_val(r, ["黒を引いた側", "assassin_team"], "不明") or "不明").strip()
+        if not ass_flag and ass_team in ("赤", "青"):
+            ass_flag = True
+
+        raw_turn = _dict_val(r, ["決着ターン", "decision_turn"], -1)
+        try:
+            turn_val = int(raw_turn) if raw_turn is not None and str(raw_turn).strip() != "" else -1
+        except Exception:
+            turn_val = -1
+
+        src_id = _dict_val(r, ["source_match_id"], "")
+        clean_records.append(
+            {
+                "source_match_id": "" if src_id is None else src_id,
+                "added_at": str(_dict_val(r, ["added_at"], "") or ""),
+                "winner_team": str(_dict_val(r, ["勝利チーム", "winner_team"], "不明") or "不明").strip(),
+                "first_team": str(_dict_val(r, ["先攻チーム", "first_team"], "不明") or "不明").strip(),
+                "red_remaining": int(_dict_val(r, ["赤チームの残り枚数", "赤残り", "red_remaining"], 0) or 0),
+                "blue_remaining": int(_dict_val(r, ["青チームの残り枚数", "青残り", "blue_remaining"], 0) or 0),
+                "assassin_triggered": ass_flag,
+                "assassin_team": ass_team,
+                "decision_turn": turn_val,
+                "notes": str(_dict_val(r, ["メモ", "notes"], "") or ""),
+                "participants": parts,
+            }
+        )
+    _post_action("save_today_matches", {"records": clean_records})
+
+
+def load_latest_capture() -> dict[str, Any] | None:
+    data = _fetch_all_from_gas()
+    cap = data.get("latest_capture")
+    if isinstance(cap, dict):
+        return cap
+    if isinstance(cap, str) and cap.strip():
+        try:
+            parsed = json.loads(cap)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
