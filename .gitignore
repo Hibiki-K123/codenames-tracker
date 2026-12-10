@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite3
+latest_capture.json
+today_matches.json
+start_app.bat
+receiver_server.py
+check_models.py
+migrate_to_gas.py
+.env
+.streamlit/secrets.toml
