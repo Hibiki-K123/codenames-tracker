@@ -535,13 +535,27 @@ def load_today_matches() -> list[dict[str, Any]]:
         rec = _normalize_match_dict(r)
         src_id = _dict_val(r, ["source_match_id"], None)
         try:
-            rec["source_match_id"] = int(src_id) if src_id is not None and str(src_id).strip() != "" else None
+            rec["source_match_id"] = (
+                int(float(src_id))
+                if src_id is not None and str(src_id).strip() != ""
+                else None
+            )
         except Exception:
             rec["source_match_id"] = None
+
+        raw_turn = _dict_val(r, ["decision_turn", "決着ターン"], -1)
+        try:
+            rec["decision_turn"] = (
+                int(float(raw_turn))
+                if raw_turn is not None and str(raw_turn).strip() != ""
+                else -1
+            )
+        except Exception:
+            rec["decision_turn"] = -1
+
         rec["added_at"] = str(_dict_val(r, ["added_at"], "") or "")
         records.append(rec)
     return records
-
 
 def save_today_matches(records: list[dict[str, Any]]) -> None:
     clean_records: list[dict[str, Any]] = []
