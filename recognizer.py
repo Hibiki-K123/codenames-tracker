@@ -17,21 +17,23 @@ IMAGE_PROMPT = """
 以下はオンライン版ボードゲーム「コードネーム」の試合結果画面のスクリーンショットです。
 画面内の情報を解析し、次のJSON形式のみで返してください。Markdownの```は不要です。
 
-読み取りと判定のルール：
-1. 先攻チーム（first_team）：
+読み取りと判定の厳格ルール：
+1. プレイヤー名の保持（最重要）：
+   - 画面やログにあるプレイヤー名は、1文字（例: "o"）や短い名前・英数字・記号であっても絶対に除外したり、別の名前・英単語・日本語に勝手に置き換えたりせず、画面やログに書かれている表記のまま抽出してください。
+   - 同一人物の重複のみ1件にまとめてください。UI文言やカード単語は除外してください。
+2. 先攻チーム（first_team）：
    - ゲームログを確認し、試合の中で一番最初にヒントを出したチーム（"赤" または "青"）を先攻チームにしてください（不明な場合のみ "不明"）。
-2. 残り枚数（red_remaining / blue_remaining）：
+3. 残り枚数（red_remaining / blue_remaining）：
    - 画面に表示されている赤チーム・青チームの残り枚数数字を読み取ってください。画面上に明示されていない場合のみ、初期枚数（先攻9枚・後攻8枚）からログ上で引けた枚数を引いて算出してください。
-3. 黒カード決着と勝利チーム（assassin_triggered / assassin_team / winner_team）：
+4. 黒カード決着と勝利チーム（assassin_triggered / assassin_team / winner_team）：
    - ゲームログ上で黒カード（暗殺者・ドクロや黒背景のカード）を引いて終了している場合は `assassin_triggered: true` とし、黒を引いた側のチーム（"赤" または "青"）を `assassin_team` に入れてください。
    - 黒カード決着の場合は、黒を引いた側と逆のチーム（赤が引いたら "青"、青が引いたら "赤"）を `winner_team` にしてください。
    - 黒カード決着でない場合は、残り枚数が 0 になったチーム（赤が 0 なら "赤"、青が 0 なら "青"）を `winner_team` にしてください。
-4. 決着ターン（decision_turn）：
+5. 決着ターン（decision_turn）：
    - ゲームログを確認し、先攻チームに何回ターンが回ってきたか（先攻チームがヒントを出した回数）を数えて1以上の整数で入れてください。全チームの合計回数ではなく、「先攻チームだけのターン数」を入れてください（不明な場合のみ -1）。
-5. 参加者（participants）：
-   - 画面やログにあるプレイヤー名のみを抽出し、重複は1人にまとめてください。
-   - 先攻チーム側のメンバーを「先攻」、後攻チーム側のメンバーを「後攻」に揃えてください。
-   - 画面の役職ラベル（"オペラティブ" または "スパイマスター"）に従って `role` を設定してください。UI文言やカード単語は除外してください。
+6. 参加者の先攻/後攻（side）と役職（role）：
+   - 各プレイヤーが所属するチーム（赤または青）と `first_team` を照らし合わせ、`first_team` と同じチームなら `"先攻"`、逆のチームなら `"後攻"` にしてください。判断できない場合は `"不明"` にしてください。
+   - 役職（`role`）は画面上の表記・配置（"オペラティブ" または "スパイマスター"）に従って設定し、不明な場合は `"不明"` にしてください。
 
 出力JSON形式：
 {
@@ -53,23 +55,25 @@ TEXT_PROMPT = """
 以下はオンライン版ボードゲーム「コードネーム」の試合終了時に取得した画面テキスト・ログ行・画面要素・構造サマリーです。
 次のJSON形式のみで返してください。Markdownの```は不要です。
 
-読み取りと判定のルール：
-1. 先攻チーム（first_team）：
-   - ゲームログ（`log_lines` / `log_rounds`）を先頭から確認し、試合の中で一番最初にヒントを出したチーム（"赤" または "青"）を先攻チームにしてください（不明な場合のみ "不明"）。
-2. 残り枚数（red_remaining / blue_remaining）：
+読み取りと判定の厳格ルール：
+1. プレイヤー名の保持（最重要）：
+   - 画面・ログ・構造サマリーにあるプレイヤー名は、1文字（例: "o"）や短い名前・記号であっても、絶対に除外したり、別の名前・単語に勝手に書き換えたりせず、元の表記のまま保持してください。
+   - 同一人物の重複のみ1件にまとめてください。UI文言やカード単語は除外してください。
+2. 先攻チーム（first_team）：
+   - ゲームログ（`log_lines` / `log_rounds` / `log_text`）を先頭から確認し、試合の中で一番最初にヒントを出したチーム（"赤" または "青"）を先攻チームにしてください（不明な場合のみ "不明"）。
+3. 残り枚数（red_remaining / blue_remaining）：
    - `structured_summary.remaining_count_candidates` に `<number-flow-react>` から読み取った赤・青チームの残り枚数候補がある場合は、その値（`team: "赤"` → `red_remaining`、`team: "青"` → `blue_remaining`）を最優先で採用してください。
    - `remaining_count_candidates` に該当がない場合のみ、先攻9枚・後攻8枚からログ上で引けた枚数を引いた値を算出してください。
-3. 黒カード決着と勝利チーム（assassin_triggered / assassin_team / winner_team）：
+4. 黒カード決着と勝利チーム（assassin_triggered / assassin_team / winner_team）：
    - ゲームログの末尾や推測結果を確認し、黒カード（暗殺者）を引いて決着している場合は `assassin_triggered: true` とし、黒を引いた側のチーム（"赤" または "青"）を `assassin_team` に入れてください。
    - 黒カード決着の場合は、黒を引いたチーム（`assassin_team`）と逆のチーム（赤が引いたら "青"、青が引いたら "赤"）を `winner_team` にしてください。
    - 黒カード決着でない場合は、残り枚数が 0 になったチーム（赤が 0 なら "赤"、青が 0 なら "青"）を `winner_team` にしてください。
-4. 決着ターン（decision_turn）：
+5. 決着ターン（decision_turn）：
    - ゲームログを確認し、先攻チームに何回ターンが回ってきたか（先攻チームがヒントを出した回数）を数えて1以上の整数で入れてください。全チームの合計回数ではなく、「先攻チームだけのターン数」を入れてください（不明な場合のみ -1）。
-5. 参加者（participants）と先攻/後攻・役職：
-   - 画面やログにあるプレイヤー名のみを抽出し、同一人物の重複は1件にまとめてください。
-   - `candidate_names_by_pos` の `nearest_role_by_pos`（"オペラティブ" / "スパイマスター"）を最優先にして `role` を設定してください。
-   - 画面のチーム枠・背景色・位置関係（`ui_elements` の色や座標）から各プレイヤーが「赤チーム」「青チーム」のどちらに所属しているかを判定し、判定した `first_team` と同じチームのメンバーを「先攻」、もう一方のチームのメンバーを「後攻」にしてください（全員が同じチームになることは通常ありません）。UI文言やカード単語は除外してください。
-6. summary_note：
+6. 参加者の先攻/後攻（side）と役職（role）：
+   - 役職（`role`）は `structured_summary.candidate_names_by_pos` の `nearest_role_by_pos`（"オペラティブ" / "スパイマスター"）を最優先にして設定してください。該当がない場合のみログや画面要素から判断し、確証がなければ `"不明"` にしてください。
+   - 先攻/後攻（`side`）は、各プレイヤーの所属チーム（赤/青）や位置・ログ上のチーム情報と `first_team` を照らし合わせ、`first_team` と同じチームなら `"先攻"`、もう一方のチームなら `"後攻"` にしてください。確証がなければ `"不明"` にしてください。
+7. summary_note：
    - 読み取った残り枚数（または算出根拠）、最初にヒントを出した先攻チーム、先攻チームのターン数、黒カード有無と勝利チーム判定の根拠を短い日本語でまとめてください。
 
 出力JSON形式：
@@ -105,6 +109,7 @@ def _get_client() -> genai.Client:
         raise RuntimeError("GEMINI_API_KEY が設定されていません。環境変数または Streamlit Secrets に設定してください。")
     return genai.Client(api_key=api_key)
 
+
 def _generate_with_retry(client: genai.Client, contents: list[Any], max_retries: int = 3):
     last_err = None
     for attempt in range(max_retries):
@@ -114,7 +119,7 @@ def _generate_with_retry(client: genai.Client, contents: list[Any], max_retries:
                 contents=contents,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    temperature=0.1,
+                    temperature=0.0,
                 ),
             )
         except APIError as e:
@@ -124,6 +129,27 @@ def _generate_with_retry(client: genai.Client, contents: list[Any], max_retries:
             else:
                 raise
     raise last_err
+
+
+def _parse_json_response(raw_text: str) -> dict:
+    text = (raw_text or "").strip()
+    if not text:
+        return {}
+    # ```json ... ``` などの囲みを除去
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text)
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                pass
+    return {}
 
 
 def _normalize_team(val: Any) -> str:
@@ -256,7 +282,6 @@ def _normalize_result(data: dict, structured_summary: dict | None = None) -> dic
                     name_to_role_hint[t] = rh
 
     raw_participants = data.get("participants")
-    # 参加者全体で left と right の両方が取れているときだけ side_hint による補正を有効にする
     matched_hints = set()
     if isinstance(raw_participants, list):
         for p in raw_participants:
@@ -285,7 +310,7 @@ def _normalize_result(data: dict, structured_summary: dict | None = None) -> dic
                 side = "先攻" if player_team == first_team else "後攻"
 
             role = _normalize_role(p.get("role"))
-            if role == "不明" and name in name_to_role_hint:
+            if name in name_to_role_hint:
                 role = name_to_role_hint[name]
 
             participants.append(
@@ -315,8 +340,7 @@ def analyze_match_image(image_bytes: bytes, mime_type: str = "image/png") -> dic
     client = _get_client()
     img = Image.open(io.BytesIO(image_bytes))
     response = _generate_with_retry(client, [IMAGE_PROMPT, img])
-    raw_text = (response.text or "").strip()
-    data = json.loads(raw_text)
+    data = _parse_json_response(response.text or "")
     return _normalize_result(data)
 
 
@@ -347,6 +371,5 @@ def analyze_match_text(
     )
 
     response = _generate_with_retry(client, [TEXT_PROMPT, combined])
-    raw_text = (response.text or "").strip()
-    data = json.loads(raw_text)
+    data = _parse_json_response(response.text or "")
     return _normalize_result(data, structured_summary=structured_summary)
