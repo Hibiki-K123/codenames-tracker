@@ -532,29 +532,60 @@ def load_today_matches() -> list[dict[str, Any]]:
     for r in raw_today:
         if not isinstance(r, dict):
             continue
-        rec = _normalize_match_dict(r)
-        src_id = _dict_val(r, ["source_match_id"], None)
+
+        src_id = r.get("source_match_id")
         try:
-            rec["source_match_id"] = (
+            parsed_src_id = (
                 int(float(src_id))
                 if src_id is not None and str(src_id).strip() != ""
                 else None
             )
         except Exception:
-            rec["source_match_id"] = None
+            parsed_src_id = None
 
-        raw_turn = _dict_val(r, ["decision_turn", "決着ターン"], -1)
+        raw_ass = r.get("assassin_triggered", False)
+        if isinstance(raw_ass, bool):
+            ass_trig = raw_ass
+        else:
+            ass_trig = str(raw_ass).strip().lower() in ("true", "1", "yes", "あり", "有")
+
+        ass_team = str(r.get("assassin_team", "不明") or "不明").strip()
+        if not ass_trig and ass_team in ("赤", "青"):
+            ass_trig = True
+
+        raw_turn = r.get("decision_turn", -1)
         try:
-            rec["decision_turn"] = (
+            turn = (
                 int(float(raw_turn))
                 if raw_turn is not None and str(raw_turn).strip() != ""
                 else -1
             )
         except Exception:
-            rec["decision_turn"] = -1
+            turn = -1
 
-        rec["added_at"] = str(_dict_val(r, ["added_at"], "") or "")
-        records.append(rec)
+        raw_parts = r.get("participants", [])
+        if isinstance(raw_parts, str) and raw_parts.strip():
+            try:
+                raw_parts = json.loads(raw_parts)
+            except Exception:
+                raw_parts = []
+        parts = [p for p in raw_parts if isinstance(p, dict)] if isinstance(raw_parts, list) else []
+
+        records.append(
+            {
+                "source_match_id": parsed_src_id,
+                "added_at": str(r.get("added_at", "") or ""),
+                "winner_team": str(r.get("winner_team", "不明") or "不明").strip(),
+                "first_team": str(r.get("first_team", "不明") or "不明").strip(),
+                "red_remaining": int(float(r.get("red_remaining", 0) or 0)),
+                "blue_remaining": int(float(r.get("blue_remaining", 0) or 0)),
+                "assassin_triggered": ass_trig,
+                "assassin_team": ass_team,
+                "decision_turn": turn,
+                "notes": str(r.get("notes", "") or ""),
+                "participants": parts,
+            }
+        )
     return records
 
 def save_today_matches(records: list[dict[str, Any]]) -> None:
