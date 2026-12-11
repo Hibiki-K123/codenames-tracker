@@ -36,8 +36,8 @@ def _load_today_matches_from_disk() -> list[dict]:
         records = load_today_matches()
         if isinstance(records, list):
             return [item for item in records if isinstance(item, dict)]
-    except Exception:
-        pass
+    except Exception as e:
+        st.warning(f"当日分データの読み込み中にエラーが発生しました: {e}")
     return []
 
 
