@@ -1,638 +1,404 @@
+import io
 import json
 import os
+import re
+import time
 from typing import Any
-import pandas as pd
-import requests
+
+from google import genai
+from google.genai import types
+from google.genai.errors import APIError
+from PIL import Image
 
 
-def _get_gas_url() -> str:
-    # 1. Streamlit Secrets があればそこから取得（クラウド公開時）
+MODEL_NAME = "gemini-3.5-flash-lite"
+
+IMAGE_PROMPT = """
+以下はオンライン版ボードゲーム「コードネーム」の試合結果画面のスクリーンショットです。
+画面内の情報を解析し、次のJSON形式のみで返してください。Markdownの```は不要です。
+
+読み取りと判定の厳格ルール：
+1. プレイヤー名の保持：
+   - 画面やログにあるプレイヤー名は、1文字（例: "o"）や短い名前・英数字・記号であっても除外したり別の名前に置き換えたりせず、画面やログに書かれている表記のまま抽出してください。
+   - 同一人物の重複のみ1件にまとめてください。UI文言やカード単語は除外してください。
+2. 先攻チーム（first_team）：
+   - ゲームログを確認し、試合の中で一番最初にヒントを出したチーム（"赤" または "青"）を先攻チームにしてください（不明な場合のみ "不明"）。
+3. 残り枚数（red_remaining / blue_remaining）：
+   - 画面に表示されている赤チーム・青チームの残り枚数数字を読み取ってください。画面上に明示されていない場合のみ、初期枚数（先攻9枚・後攻8枚）からログ上で引けた枚数を引いて算出してください。
+4. 黒カード決着と勝利チーム（assassin_triggered / assassin_team / winner_team）：
+   - ゲームログ上で黒カード（暗殺者・ドクロや黒背景のカード）を引いて終了している場合は `assassin_triggered: true` とし、黒を引いた側のチーム（"赤" または "青"）を `assassin_team` に入れてください。
+   - 黒カード決着の場合は、黒を引いた側と逆のチーム（赤が引いたら "青"、青が引いたら "赤"）を `winner_team` にしてください。
+   - 黒カード決着でない場合は、残り枚数が 0 になったチーム（赤が 0 なら "赤"、青が 0 なら "青"）を `winner_team` にしてください。
+5. 決着ターン（decision_turn）：
+   - ゲームログを確認し、先攻チームに何回ターンが回ってきたか（先攻チームがヒントを出した回数）を数えて1以上の整数で入れてください。全チームの合計回数ではなく、「先攻チームだけのターン数」を入れてください（不明な場合のみ -1）。
+6. 参加者の先攻/後攻（side）と役職（role）：
+   - 画面の左右のチーム枠（左＝青チーム枠、右＝赤チーム枠）と `first_team` を照らし合わせ、`first_team` と同じチームなら `"先攻"`、逆のチームなら `"後攻"` にしてください。判断できない場合は `"不明"` にしてください。
+   - 役職（`role`）は、画面上の「オペラティブ」枠と「スパイマスター」枠のどちらに配置されているかを優先して判定してください（通常、各チーム枠の上側がオペラティブ、下側がスパイマスターです）。判断できない場合のみ `"不明"` にしてください。
+
+出力JSON形式：
+{
+  "winner_team": "赤" | "青" | "不明",
+  "first_team": "赤" | "青" | "不明",
+  "red_remaining": 整数,
+  "blue_remaining": 整数,
+  "assassin_triggered": true | false,
+  "assassin_team": "赤" | "青" | "不明",
+  "decision_turn": 整数,
+  "participants": [
+    {"name": "名前", "side": "先攻" | "後攻" | "不明", "role": "オペラティブ" | "スパイマスター" | "不明"}
+  ],
+  "summary_note": "短い日本語メモ"
+}
+"""
+
+TEXT_PROMPT = """
+以下はオンライン版ボードゲーム「コードネーム」の試合終了時に取得した画面テキスト・ログ行・画面要素・構造サマリーです。
+次のJSON形式のみで返してください。Markdownの```は不要です。
+
+読み取りと判定の厳格ルール：
+1. プレイヤー名の保持：
+   - 画面・ログ・構造サマリーにあるプレイヤー名は、1文字（例: "o"）や短い名前・記号であっても除外したり別の名前に書き換えたりせず、元の表記のまま保持してください。
+   - 同一人物の重複のみ1件にまとめてください。UI文言やカード単語は除外してください。
+2. 先攻チーム（first_team）：
+   - ゲームログ（`log_lines` / `log_rounds` / `log_text`）を先頭から確認し、試合の中で一番最初にヒントを出したチーム（"赤" または "青"）を先攻チームにしてください（不明な場合のみ "不明"）。
+3. 残り枚数（red_remaining / blue_remaining）：
+   - `structured_summary.remaining_count_candidates` に `<number-flow-react>` から読み取った赤・青チームの残り枚数候補がある場合は、その値（`team: "赤"` → `red_remaining`、`team: "青"` → `blue_remaining`）を最優先で採用してください。
+   - `remaining_count_candidates` に該当がない場合のみ、先攻9枚・後攻8枚からログ上で引けた枚数を引いた値を算出してください。
+4. 黒カード決着と勝利チーム（assassin_triggered / assassin_team / winner_team）：
+   - ゲームログの末尾や推測結果を確認し、黒カード（暗殺者）を引いて決着している場合は `assassin_triggered: true` とし、黒を引いた側のチーム（"赤" または "青"）を `assassin_team` に入れてください。
+   - 黒カード決着の場合は、黒を引いたチーム（`assassin_team`）と逆のチーム（赤が引いたら "青"、青が引いたら "赤"）を `winner_team` にしてください。
+   - 黒カード決着でない場合は、残り枚数が 0 になったチーム（赤が 0 なら "赤"、青が 0 なら "青"）を `winner_team` にしてください。
+5. 決着ターン（decision_turn）：
+   - ゲームログを確認し、先攻チームに何回ターンが回ってきたか（先攻チームがヒントを出した回数）を数えて1以上の整数で入れてください。全チームの合計回数ではなく、「先攻チームだけのターン数」を入れてください（不明な場合のみ -1）。
+6. 参加者の先攻/後攻（side）と役職（role）：
+   - 役職（`role`）は、`structured_summary.team_role_groups` または `structured_summary.candidate_names_by_pos` の `role_hint` / `nearest_role_by_pos`（"オペラティブ" / "スパイマスター"）を最優先にして設定してください。画面のチーム枠で「オペラティブ」枠と「スパイマスター」枠が分かれている場合は、枠の所属をログより優先してください。確証がなければ `"不明"` にしてください。
+   - 先攻/後攻（`side`）は、各プレイヤーの所属チーム（赤/青）や位置・ログ上のチーム情報と `first_team` を照らし合わせ、`first_team` と同じチームなら `"先攻"`、もう一方のチームなら `"後攻"` にしてください。確証がなければ `"不明"` にしてください。
+7. summary_note：
+   - 読み取った残り枚数（または算出根拠）、最初にヒントを出した先攻チーム、先攻チームのターン数、黒カード有無と勝利チーム判定の根拠を短い日本語でまとめてください。
+
+出力JSON形式：
+{
+  "winner_team": "赤" | "青" | "不明",
+  "first_team": "赤" | "青" | "不明",
+  "red_remaining": 整数,
+  "blue_remaining": 整数,
+  "assassin_triggered": true | false,
+  "assassin_team": "赤" | "青" | "不明",
+  "decision_turn": 整数,
+  "participants": [
+    {"name": "名前", "side": "先攻" | "後攻" | "不明", "role": "オペラティブ" | "スパイマスター" | "不明"}
+  ],
+  "summary_note": "短い日本語メモ"
+}
+"""
+
+
+def _get_client() -> genai.Client:
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        try:
+            import streamlit as st
+
+            if "GEMINI_API_KEY" in st.secrets:
+                api_key = str(st.secrets["GEMINI_API_KEY"]).strip()
+            elif "gemini" in st.secrets and "api_key" in st.secrets["gemini"]:
+                api_key = str(st.secrets["gemini"]["api_key"]).strip()
+        except Exception:
+            pass
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY が設定されていません。環境変数または Streamlit Secrets に設定してください。")
+    return genai.Client(api_key=api_key)
+
+
+def _generate_with_retry(client: genai.Client, contents: list[Any], max_retries: int = 3):
+    last_err = None
+    for attempt in range(max_retries):
+        try:
+            return client.models.generate_content(
+                model=MODEL_NAME,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.0,
+                ),
+            )
+        except APIError as e:
+            last_err = e
+            if attempt < max_retries - 1:
+                time.sleep(1.5 * (attempt + 1))
+            else:
+                raise
+    raise last_err
+
+
+def _parse_json_response(raw_text: str) -> dict:
+    text = (raw_text or "").strip()
+    if not text:
+        return {}
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text)
     try:
-        import streamlit as st
-
-        if "GAS_WEB_APP_URL" in st.secrets:
-            return str(st.secrets["GAS_WEB_APP_URL"]).strip()
-        if "gas" in st.secrets and "web_app_url" in st.secrets["gas"]:
-            return str(st.secrets["gas"]["web_app_url"]).strip()
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
     except Exception:
-        pass
-
-    # 2. 環境変数 GAS_WEB_APP_URL があればそこから取得（ローカルテスト時など）
-    env_url = str(os.environ.get("GAS_WEB_APP_URL") or "").strip()
-    if env_url:
-        return env_url
-
-    # 3. 必要に応じてローカルテスト用に直接記述する場合のフォールバック
-    return ""
-
-
-def _post_action(action: str, payload: dict[str, Any] | None = None, timeout: int = 25) -> dict[str, Any]:
-    url = _get_gas_url()
-    if not url:
-        raise RuntimeError(
-            "GAS_WEB_APP_URL が設定されていません。環境変数または Streamlit Secrets に GAS の Web アプリ URL を設定してください。"
-        )
-    body = {"action": action}
-    if payload:
-        body.update(payload)
-
-    resp = requests.post(url, json=body, timeout=timeout)
-    resp.raise_for_status()
-    data = resp.json()
-    if not isinstance(data, dict) or not data.get("ok", False):
-        err_msg = data.get("error") or data.get("message") or "GAS 処理でエラーが発生しました。"
-        raise RuntimeError(str(err_msg))
-    return data
+        match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                pass
+    return {}
 
 
-def _fetch_all_from_gas(timeout: int = 20) -> dict[str, Any]:
-    url = _get_gas_url()
-    if not url:
-        raise RuntimeError(
-            "GAS_WEB_APP_URL が設定されていません。環境変数または Streamlit Secrets に GAS の Web アプリ URL を設定してください。"
-        )
-    resp = requests.get(url, timeout=timeout)
-    resp.raise_for_status()
-    data = resp.json()
-    if not isinstance(data, dict) or not data.get("ok", False):
-        err_msg = data.get("error") or data.get("message") or "GAS からのデータ取得に失敗しました。"
-        raise RuntimeError(str(err_msg))
-    return data
+def _normalize_team(val: Any) -> str:
+    s = str(val or "").strip()
+    if s in ("赤", "レッド", "red", "Red", "RED"):
+        return "赤"
+    if s in ("青", "ブルー", "blue", "Blue", "BLUE"):
+        return "青"
+    return "不明"
 
 
-def _dict_val(d: dict[str, Any], keys: list[str], default: Any = None) -> Any:
-    for k in keys:
-        if k in d and d[k] is not None and str(d[k]) != "":
-            return d[k]
+def _normalize_side(val: Any) -> str:
+    s = str(val or "").strip()
+    if s in ("先攻", "first", "First", "FIRST"):
+        return "先攻"
+    if s in ("後攻", "second", "Second", "SECOND"):
+        return "後攻"
+    return "不明"
+
+
+def _normalize_role(val: Any) -> str:
+    s = str(val or "").strip()
+    if "スパイマスター" in s or s.lower() in ("spymaster", "sm"):
+        return "スパイマスター"
+    if "オペラティブ" in s or s.lower() in ("operative", "op"):
+        return "オペラティブ"
+    return "不明"
+
+
+def _normalize_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        return int(val)
+    s = str(val or "").strip()
+    if re.fullmatch(r"-?[0-9]+", s):
+        return int(s)
     return default
 
 
-def _parse_participants(raw: Any) -> list[dict[str, str]]:
-    if isinstance(raw, list):
-        return [p for p in raw if isinstance(p, dict)]
-    if isinstance(raw, str) and raw.strip():
-        try:
-            data = json.loads(raw)
-            if isinstance(data, list):
-                return [p for p in data if isinstance(p, dict)]
-        except Exception:
-            pass
-    return []
+def _extract_dom_remaining(structured_summary: dict | None) -> tuple[int | None, int | None]:
+    if not isinstance(structured_summary, dict):
+        return None, None
+    candidates = structured_summary.get("remaining_count_candidates") or []
+    red_val = None
+    blue_val = None
+    unassigned = []
 
-
-def _parse_assassin_flag(val: Any) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return int(val) != 0
-    s = str(val or "").strip().lower()
-    return s in ("1", "true", "yes", "あり", "有")
-
-
-def _normalize_match_dict(raw_row: dict[str, Any]) -> dict[str, Any]:
-    parts = _parse_participants(_dict_val(raw_row, ["participants", "participants_json", "参加者"], "[]"))
-    ass_flag = _parse_assassin_flag(_dict_val(raw_row, ["黒カード決着", "assassin_triggered"], False))
-    ass_team = str(_dict_val(raw_row, ["黒を引いた側", "assassin_team"], "不明") or "不明").strip()
-    if not ass_flag and ass_team in ("赤", "青"):
-        ass_flag = True
-
-    raw_turn = _dict_val(raw_row, ["決着ターン", "decision_turn"], -1)
-    try:
-        turn_val = int(raw_turn) if raw_turn is not None and str(raw_turn).strip() != "" else -1
-    except Exception:
-        turn_val = -1
-
-    raw_id = _dict_val(raw_row, ["id"], 0)
-    try:
-        match_id = int(raw_id) if raw_id is not None and str(raw_id).strip() != "" else 0
-    except Exception:
-        match_id = 0
-
-    raw_red = _dict_val(raw_row, ["赤チームの残り枚数", "赤残り", "red_remaining"], 0)
-    raw_blue = _dict_val(raw_row, ["青チームの残り枚数", "青残り", "blue_remaining"], 0)
-    try:
-        red_val = int(raw_red) if raw_red is not None and str(raw_red).strip() != "" else 0
-    except Exception:
-        red_val = 0
-    try:
-        blue_val = int(raw_blue) if raw_blue is not None and str(raw_blue).strip() != "" else 0
-    except Exception:
-        blue_val = 0
-
-    return {
-        "id": match_id,
-        "登録日時": str(_dict_val(raw_row, ["登録日時", "created_at"], "") or ""),
-        "勝利チーム": str(_dict_val(raw_row, ["勝利チーム", "winner_team"], "不明") or "不明").strip(),
-        "先攻チーム": str(_dict_val(raw_row, ["先攻チーム", "first_team"], "不明") or "不明").strip(),
-        "赤チームの残り枚数": red_val,
-        "青チームの残り枚数": blue_val,
-        "黒カード決着": "あり" if ass_flag else "なし",
-        "黒を引いた側": ass_team,
-        "決着ターン": turn_val,
-        "メモ": str(_dict_val(raw_row, ["メモ", "notes"], "") or ""),
-        "participants": parts,
-    }
-
-
-def init_db() -> None:
-    # GAS 側でシートとヘッダーを自動初期化するため、接続設定の確認のみ行う
-    _ = _get_gas_url()
-
-
-def insert_match(
-    winner_team: str,
-    first_team: str,
-    red_remaining: int,
-    blue_remaining: int,
-    assassin_triggered: bool,
-    assassin_team: str,
-    decision_turn: int,
-    notes: str,
-    participants: list[dict[str, Any]] | None = None,
-) -> int:
-    clean_parts = []
-    for p in participants or []:
-        if isinstance(p, dict):
-            name = str(p.get("name") or "").strip()
-            if name:
-                clean_parts.append(
-                    {
-                        "name": name,
-                        "side": str(p.get("side") or "不明").strip(),
-                        "role": str(p.get("role") or "不明").strip(),
-                    }
-                )
-
-    match_payload = {
-        "winner_team": str(winner_team or "不明").strip(),
-        "first_team": str(first_team or "不明").strip(),
-        "red_remaining": int(red_remaining),
-        "blue_remaining": int(blue_remaining),
-        "assassin_triggered": bool(assassin_triggered),
-        "assassin_team": str(assassin_team or "不明").strip(),
-        "decision_turn": int(decision_turn),
-        "notes": str(notes or ""),
-        "participants": clean_parts,
-    }
-    res = _post_action("insert_match", {"match": match_payload})
-    try:
-        return int(res.get("id", 0) or 0)
-    except Exception:
-        return 0
-
-
-def load_matches() -> pd.DataFrame:
-    data = _fetch_all_from_gas()
-    raw_matches = data.get("matches") or []
-    if not isinstance(raw_matches, list) or not raw_matches:
-        return pd.DataFrame()
-
-    records = [_normalize_match_dict(r) for r in raw_matches if isinstance(r, dict)]
-    if not records:
-        return pd.DataFrame()
-
-    df = pd.DataFrame(records)
-    if "id" in df.columns:
-        df = df.sort_values(by="id", ascending=False).reset_index(drop=True)
-    return df
-
-
-def delete_match(match_id: int) -> None:
-    _post_action("delete_match", {"id": int(match_id)})
-
-
-def delete_all_matches() -> None:
-    _post_action("delete_all_matches", {})
-
-
-def load_player_aliases() -> pd.DataFrame:
-    data = _fetch_all_from_gas()
-    raw_aliases = data.get("player_aliases") or []
-    if not isinstance(raw_aliases, list) or not raw_aliases:
-        return pd.DataFrame(columns=["統合元プレイヤー名", "統合先代表名"])
-
-    rows = []
-    for r in raw_aliases:
-        if not isinstance(r, dict):
+    for c in candidates:
+        if not isinstance(c, dict):
             continue
-        src = str(_dict_val(r, ["統合元プレイヤー名", "alias_name"], "") or "").strip()
-        dst = str(_dict_val(r, ["統合先代表名", "canonical_name"], "") or "").strip()
-        if src and dst:
-            rows.append({"統合元プレイヤー名": src, "統合先代表名": dst})
-
-    if not rows:
-        return pd.DataFrame(columns=["統合元プレイヤー名", "統合先代表名"])
-
-    df = pd.DataFrame(rows)
-    return df.sort_values(by=["統合先代表名", "統合元プレイヤー名"]).reset_index(drop=True)
-
-
-def _get_alias_map() -> dict[str, str]:
-    df = load_player_aliases()
-    mapping: dict[str, str] = {}
-    if not df.empty:
-        for _, r in df.iterrows():
-            src = str(r["統合元プレイヤー名"]).strip()
-            dst = str(r["統合先代表名"]).strip()
-            if src and dst and src != dst:
-                mapping[src] = dst
-    return mapping
-
-
-def add_player_alias(alias_name: str, canonical_name: str) -> tuple[bool, str]:
-    src = str(alias_name or "").strip()
-    dst = str(canonical_name or "").strip()
-    if not src or not dst:
-        return False, "統合元・統合先の名前を入力してください。"
-    if src == dst:
-        return False, "同じ名前同士は統合できません。"
-
-    res = _post_action("add_alias", {"source_name": src, "target_name": dst})
-    msg = str(res.get("message") or f"「{src}」を「{dst}」に統合しました。")
-    return True, msg
-
-
-def delete_player_alias(alias_name: str) -> None:
-    _post_action("delete_alias", {"source_name": str(alias_name or "").strip()})
-
-
-def get_all_known_player_names() -> list[str]:
-    data = _fetch_all_from_gas()
-    names: set[str] = set()
-
-    for r in data.get("matches") or []:
-        if isinstance(r, dict):
-            parts = _parse_participants(_dict_val(r, ["participants", "participants_json", "参加者"], "[]"))
-            for p in parts:
-                n = str(p.get("name") or "").strip()
-                if n:
-                    names.add(n)
-
-    for ar in data.get("player_aliases") or []:
-        if isinstance(ar, dict):
-            src = str(_dict_val(ar, ["統合元プレイヤー名", "alias_name"], "") or "").strip()
-            dst = str(_dict_val(ar, ["統合先代表名", "canonical_name"], "") or "").strip()
-            if src:
-                names.add(src)
-            if dst:
-                names.add(dst)
-
-    return sorted(names)
-
-
-def _fmt_rate_pair(wins: int, games: int) -> str:
-    if games <= 0:
-        return "-"
-    pct = round(wins / games * 100, 1)
-    return f"{pct:.1f}% ({wins}/{games})"
-
-
-def _new_p_stat() -> dict[str, int]:
-    return {
-        "total_g": 0,
-        "g": 0,
-        "w": 0,
-        "fg": 0,
-        "fw": 0,
-        "sg": 0,
-        "sw": 0,
-        "op_g": 0,
-        "op_w": 0,
-        "op_blk_g": 0,
-        "op_blk_w": 0,
-        "sm_g": 0,
-        "sm_w": 0,
-        "f_op_g": 0,
-        "f_op_w": 0,
-        "s_op_g": 0,
-        "s_op_w": 0,
-        "f_sm_g": 0,
-        "f_sm_w": 0,
-        "s_sm_g": 0,
-        "s_sm_w": 0,
-    }
-
-
-def calc_summary() -> dict[str, Any]:
-    data = _fetch_all_from_gas()
-
-    alias_map: dict[str, str] = {}
-    for ar in data.get("player_aliases") or []:
-        if isinstance(ar, dict):
-            src = str(_dict_val(ar, ["統合元プレイヤー名", "alias_name"], "") or "").strip()
-            dst = str(_dict_val(ar, ["統合先代表名", "canonical_name"], "") or "").strip()
-            if src and dst and src != dst:
-                alias_map[src] = dst
-
-    raw_matches = [r for r in (data.get("matches") or []) if isinstance(r, dict)]
-    records = [_normalize_match_dict(r) for r in raw_matches]
-    records.sort(key=lambda x: x["id"])
-
-    total = len(records)
-    if total == 0:
-        return {
-            "total": 0,
-            "first_wins": 0,
-            "second_wins": 0,
-            "first_win_rate": 0.0,
-            "second_win_rate": 0.0,
-            "first_decided_total": 0,
-            "black_any_count": 0,
-            "black_any_rate": 0.0,
-            "black_first_count": 0,
-            "black_first_rate": 0.0,
-            "black_second_count": 0,
-            "black_second_rate": 0.0,
-            "turn_df": pd.DataFrame(),
-            "player_df": pd.DataFrame(),
-            "player_total_games": {},
-        }
-
-    first_wins = 0
-    second_wins = 0
-    first_decided_total = 0
-    black_any_count = 0
-    black_first_count = 0
-    black_second_count = 0
-
-    buckets = ["1.2.3ターン目", "4ターン目", "5ターン目以降"]
-    turn_counts = {b: {"first": 0, "second": 0} for b in buckets}
-    player_stats: dict[str, dict[str, int]] = {}
-
-    for rec in records:
-        winner = str(rec.get("勝利チーム") or "不明").strip()
-        first = str(rec.get("先攻チーム") or "不明").strip()
-        second = "青" if first == "赤" else ("赤" if first == "青" else "不明")
-
-        ass_trig = str(rec.get("黒カード決着") or "なし").strip() == "あり"
-        ass_team = str(rec.get("黒を引いた側") or "不明").strip()
-        if not ass_trig and ass_team in ("赤", "青"):
-            ass_trig = True
-
-        turn = int(rec.get("決着ターン") if rec.get("決着ターン") is not None else -1)
-
-        if first in ("赤", "青") and winner in ("赤", "青"):
-            first_decided_total += 1
-            if winner == first:
-                first_wins += 1
-            else:
-                second_wins += 1
-
-        if ass_trig:
-            black_any_count += 1
-            if first in ("赤", "青") and ass_team == first:
-                black_first_count += 1
-            elif second in ("赤", "青") and ass_team == second:
-                black_second_count += 1
-
-        if turn >= 1 and first in ("赤", "青") and winner in ("赤", "青"):
-            if turn <= 3:
-                b_key = "1.2.3ターン目"
-            elif turn == 4:
-                b_key = "4ターン目"
-            else:
-                b_key = "5ターン目以降"
-
-            if winner == first:
-                turn_counts[b_key]["first"] += 1
-            else:
-                turn_counts[b_key]["second"] += 1
-
-        for p in rec.get("participants") or []:
-            raw_name = str(p.get("name") or "").strip()
-            if not raw_name:
-                continue
-            name = alias_map.get(raw_name, raw_name)
-            p_side = str(p.get("side") or "不明").strip()
-            p_role = str(p.get("role") or "不明").strip()
-
-            if name not in player_stats:
-                player_stats[name] = _new_p_stat()
-            st_p = player_stats[name]
-            st_p["total_g"] += 1
-
-            player_team = "不明"
-            if p_side == "先攻" and first in ("赤", "青"):
-                player_team = first
-            elif p_side == "後攻" and second in ("赤", "青"):
-                player_team = second
-
-            if player_team not in ("赤", "青") or winner not in ("赤", "青"):
-                continue
-
-            is_win = 1 if winner == player_team else 0
-            team_pulled_black = 1 if (ass_trig and ass_team == player_team) else 0
-
-            st_p["g"] += 1
-            st_p["w"] += is_win
-
-            if p_side == "先攻":
-                st_p["fg"] += 1
-                st_p["fw"] += is_win
-            elif p_side == "後攻":
-                st_p["sg"] += 1
-                st_p["sw"] += is_win
-
-            if p_role == "オペラティブ":
-                st_p["op_g"] += 1
-                st_p["op_w"] += is_win
-                st_p["op_blk_g"] += 1
-                st_p["op_blk_w"] += team_pulled_black
-                if p_side == "先攻":
-                    st_p["f_op_g"] += 1
-                    st_p["f_op_w"] += is_win
-                elif p_side == "後攻":
-                    st_p["s_op_g"] += 1
-                    st_p["s_op_w"] += is_win
-            elif p_role == "スパイマスター":
-                st_p["sm_g"] += 1
-                st_p["sm_w"] += is_win
-                if p_side == "先攻":
-                    st_p["f_sm_g"] += 1
-                    st_p["f_sm_w"] += is_win
-                elif p_side == "後攻":
-                    st_p["s_sm_g"] += 1
-                    st_p["s_sm_w"] += is_win
-
-    first_win_rate = round(first_wins / first_decided_total * 100, 1) if first_decided_total > 0 else 0.0
-    second_win_rate = round(second_wins / first_decided_total * 100, 1) if first_decided_total > 0 else 0.0
-    black_any_rate = round(black_any_count / total * 100, 1)
-    black_first_rate = round(black_first_count / total * 100, 1)
-    black_second_rate = round(black_second_count / total * 100, 1)
-
-    total_decided_turns = sum(turn_counts[b]["first"] + turn_counts[b]["second"] for b in buckets)
-    turn_rows = []
-    for b in buckets:
-        f_cnt = turn_counts[b]["first"]
-        s_cnt = turn_counts[b]["second"]
-        both_cnt = f_cnt + s_cnt
-        f_rate = f"{(f_cnt / total_decided_turns * 100):.1f}%" if total_decided_turns > 0 else "0.0%"
-        s_rate = f"{(s_cnt / total_decided_turns * 100):.1f}%" if total_decided_turns > 0 else "0.0%"
-        both_rate = f"{(both_cnt / total_decided_turns * 100):.1f}%" if total_decided_turns > 0 else "0.0%"
-        turn_rows.append(
-            {
-                "ターン区分": b,
-                "先攻決着数": f_cnt,
-                "先攻決着確率(全決着ターン比)": f_rate,
-                "後攻決着数": s_cnt,
-                "後攻決着確率(全決着ターン比)": s_rate,
-                "先攻or後攻合計数": both_cnt,
-                "先攻or後攻決着確率(全決着ターン比)": both_rate,
-            }
-        )
-    turn_df = pd.DataFrame(turn_rows)
-
-    player_rows = []
-    player_total_games: dict[str, int] = {}
-    for name, d in sorted(player_stats.items(), key=lambda x: (-x[1]["total_g"], x[0])):
-        player_total_games[name] = d["total_g"]
-        player_rows.append(
-            {
-                "プレイヤー": name,
-                "通算試合数": d["total_g"],
-                "全体勝率": _fmt_rate_pair(d["w"], d["g"]),
-                "先攻勝率": _fmt_rate_pair(d["fw"], d["fg"]),
-                "後攻勝率": _fmt_rate_pair(d["sw"], d["sg"]),
-                "オペラティブ勝率": _fmt_rate_pair(d["op_w"], d["op_g"]),
-                "オペラティブ黒引かせ率": _fmt_rate_pair(d["op_blk_w"], d["op_blk_g"]),
-                "スパイマスター勝率": _fmt_rate_pair(d["sm_w"], d["sm_g"]),
-                "先攻×オペラティブ": _fmt_rate_pair(d["f_op_w"], d["f_op_g"]),
-                "後攻×オペラティブ": _fmt_rate_pair(d["s_op_w"], d["s_op_g"]),
-                "先攻×スパイマスター": _fmt_rate_pair(d["f_sm_w"], d["f_sm_g"]),
-                "後攻×スパイマスター": _fmt_rate_pair(d["s_sm_w"], d["s_sm_g"]),
-            }
-        )
-    player_df = pd.DataFrame(player_rows)
-
-    return {
-        "total": total,
-        "first_wins": first_wins,
-        "second_wins": second_wins,
-        "first_win_rate": first_win_rate,
-        "second_win_rate": second_win_rate,
-        "first_decided_total": first_decided_total,
-        "black_any_count": black_any_count,
-        "black_any_rate": black_any_rate,
-        "black_first_count": black_first_count,
-        "black_first_rate": black_first_rate,
-        "black_second_count": black_second_count,
-        "black_second_rate": black_second_rate,
-        "turn_df": turn_df,
-        "player_df": player_df,
-        "player_total_games": player_total_games,
-    }
-
-def load_today_matches() -> list[dict[str, Any]]:
-    data = _fetch_all_from_gas()
-    raw_today = data.get("today_matches") or []
-    if not isinstance(raw_today, list) or not raw_today:
-        return []
-
-    records: list[dict[str, Any]] = []
-    for r in raw_today:
-        if not isinstance(r, dict):
+        val = _normalize_int(c.get("value"), -1)
+        if val < 0 or val > 25:
             continue
-
-        src_id = r.get("source_match_id")
-        try:
-            parsed_src_id = (
-                int(float(src_id))
-                if src_id is not None and str(src_id).strip() != ""
-                else None
-            )
-        except Exception:
-            parsed_src_id = None
-
-        raw_ass = r.get("assassin_triggered", False)
-        if isinstance(raw_ass, bool):
-            ass_trig = raw_ass
+        team = _normalize_team(c.get("team"))
+        if team == "赤" and red_val is None:
+            red_val = val
+        elif team == "青" and blue_val is None:
+            blue_val = val
         else:
-            ass_trig = str(raw_ass).strip().lower() in ("true", "1", "yes", "あり", "有")
+            unassigned.append((val, str(c.get("area_side") or c.get("side_hint") or "")))
 
-        ass_team = str(r.get("assassin_team", "不明") or "不明").strip()
-        if not ass_trig and ass_team in ("赤", "青"):
-            ass_trig = True
+    for val, area in unassigned:
+        if "red" in area or "right" in area:
+            if red_val is None:
+                red_val = val
+        elif "blue" in area or "left" in area:
+            if blue_val is None:
+                blue_val = val
 
-        raw_turn = r.get("decision_turn", -1)
-        try:
-            turn = (
-                int(float(raw_turn))
-                if raw_turn is not None and str(raw_turn).strip() != ""
-                else -1
-            )
-        except Exception:
-            turn = -1
+    return red_val, blue_val
 
-        raw_parts = r.get("participants", [])
-        if isinstance(raw_parts, str) and raw_parts.strip():
-            try:
-                raw_parts = json.loads(raw_parts)
-            except Exception:
-                raw_parts = []
-        parts = [p for p in raw_parts if isinstance(p, dict)] if isinstance(raw_parts, list) else []
 
-        records.append(
-            {
-                "source_match_id": parsed_src_id,
-                "added_at": str(r.get("added_at", "") or ""),
-                "winner_team": str(r.get("winner_team", "不明") or "不明").strip(),
-                "first_team": str(r.get("first_team", "不明") or "不明").strip(),
-                "red_remaining": int(float(r.get("red_remaining", 0) or 0)),
-                "blue_remaining": int(float(r.get("blue_remaining", 0) or 0)),
-                "assassin_triggered": ass_trig,
-                "assassin_team": ass_team,
-                "decision_turn": turn,
-                "notes": str(r.get("notes", "") or ""),
-                "participants": parts,
-            }
-        )
-    return records
+def _calc_remaining_from_scored(team: str, first_team: str, scored: int, fallback_rem: int) -> int:
+    if scored >= 0 and first_team in ("赤", "青") and team in ("赤", "青"):
+        initial = 9 if team == first_team else 8
+        return max(0, initial - scored)
+    return max(0, fallback_rem)
 
-def save_today_matches(records: list[dict[str, Any]]) -> None:
-    clean_records: list[dict[str, Any]] = []
-    for r in records or []:
-        if not isinstance(r, dict):
+
+def _extract_role_hints(structured_summary: dict | None) -> dict[str, str]:
+    name_to_role_hint: dict[str, str] = {}
+    if not isinstance(structured_summary, dict):
+        return name_to_role_hint
+
+    # team_role_groups があれば最優先で登録
+    groups = structured_summary.get("team_role_groups")
+    if isinstance(groups, dict):
+        for team_key, team_val in groups.items():
+            if not isinstance(team_val, dict):
+                continue
+            for role_key in ("オペラティブ", "スパイマスター"):
+                members = team_val.get(role_key)
+                if isinstance(members, list):
+                    for m in members:
+                        name = str(m or "").strip()
+                        if name and name not in name_to_role_hint:
+                            name_to_role_hint[name] = role_key
+
+    for item in structured_summary.get("candidate_names_by_pos") or []:
+        if not isinstance(item, dict):
             continue
-        parts = _parse_participants(_dict_val(r, ["participants", "participants_json", "参加者"], []))
-        ass_flag = _parse_assassin_flag(_dict_val(r, ["黒カード決着", "assassin_triggered"], False))
-        ass_team = str(_dict_val(r, ["黒を引いた側", "assassin_team"], "不明") or "不明").strip()
-        if not ass_flag and ass_team in ("赤", "青"):
-            ass_flag = True
+        t = str(item.get("text") or "").strip()
+        if not t or t in name_to_role_hint:
+            continue
+        rh = _normalize_role(item.get("role_hint") or item.get("nearest_role_by_pos"))
+        if rh != "不明":
+            name_to_role_hint[t] = rh
 
-        raw_turn = _dict_val(r, ["決着ターン", "decision_turn"], -1)
-        try:
-            turn_val = int(raw_turn) if raw_turn is not None and str(raw_turn).strip() != "" else -1
-        except Exception:
-            turn_val = -1
+    return name_to_role_hint
 
-        src_id = _dict_val(r, ["source_match_id"], "")
-        clean_records.append(
-            {
-                "source_match_id": "" if src_id is None else src_id,
-                "added_at": str(_dict_val(r, ["added_at"], "") or ""),
-                "winner_team": str(_dict_val(r, ["勝利チーム", "winner_team"], "不明") or "不明").strip(),
-                "first_team": str(_dict_val(r, ["先攻チーム", "first_team"], "不明") or "不明").strip(),
-                "red_remaining": int(_dict_val(r, ["赤チームの残り枚数", "赤残り", "red_remaining"], 0) or 0),
-                "blue_remaining": int(_dict_val(r, ["青チームの残り枚数", "青残り", "blue_remaining"], 0) or 0),
-                "assassin_triggered": ass_flag,
-                "assassin_team": ass_team,
-                "decision_turn": turn_val,
-                "notes": str(_dict_val(r, ["メモ", "notes"], "") or ""),
-                "participants": parts,
-            }
-        )
-    _post_action("save_today_matches", {"records": clean_records})
 
-def load_latest_capture() -> dict[str, Any] | None:
-    data = _fetch_all_from_gas()
-    cap = data.get("latest_capture")
-    if isinstance(cap, dict):
-        return cap
-    if isinstance(cap, str) and cap.strip():
-        try:
-            parsed = json.loads(cap)
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            pass
-    return None
+def _normalize_result(data: dict, structured_summary: dict | None = None) -> dict:
+    if not isinstance(data, dict):
+        data = {}
+
+    winner_team = _normalize_team(data.get("winner_team"))
+    first_team = _normalize_team(data.get("first_team"))
+    red_scored = _normalize_int(data.get("red_scored"), -1)
+    blue_scored = _normalize_int(data.get("blue_scored"), -1)
+    raw_red_rem = _normalize_int(data.get("red_remaining"), 0)
+    raw_blue_rem = _normalize_int(data.get("blue_remaining"), 0)
+    assassin_triggered = bool(data.get("assassin_triggered", False))
+    assassin_team = _normalize_team(data.get("assassin_team"))
+    decision_turn = _normalize_int(data.get("decision_turn"), 0)
+
+    dom_red, dom_blue = _extract_dom_remaining(structured_summary)
+    if dom_red is not None:
+        red_rem = dom_red
+    elif red_scored >= 0:
+        red_rem = _calc_remaining_from_scored("赤", first_team, red_scored, raw_red_rem)
+    else:
+        red_rem = max(0, raw_red_rem)
+
+    if dom_blue is not None:
+        blue_rem = dom_blue
+    elif blue_scored >= 0:
+        blue_rem = _calc_remaining_from_scored("青", first_team, blue_scored, raw_blue_rem)
+    else:
+        blue_rem = max(0, raw_blue_rem)
+
+    if assassin_triggered and assassin_team in ("赤", "青"):
+        winner_team = "青" if assassin_team == "赤" else "赤"
+    elif red_rem == 0 and blue_rem > 0:
+        winner_team = "赤"
+    elif blue_rem == 0 and red_rem > 0:
+        winner_team = "青"
+
+    name_to_side_hint: dict[str, str] = {}
+    if isinstance(structured_summary, dict):
+        for item in structured_summary.get("candidate_names_by_pos") or []:
+            if isinstance(item, dict):
+                t = str(item.get("text") or "").strip()
+                if not t:
+                    continue
+                sh = str(item.get("side_hint") or "").strip()
+                if sh in ("left", "right") and t not in name_to_side_hint:
+                    name_to_side_hint[t] = sh
+
+    name_to_role_hint = _extract_role_hints(structured_summary)
+
+    raw_participants = data.get("participants")
+    matched_hints = set()
+    if isinstance(raw_participants, list):
+        for p in raw_participants:
+            if isinstance(p, dict):
+                n = str(p.get("name") or "").strip()
+                if n in name_to_side_hint:
+                    matched_hints.add(name_to_side_hint[n])
+    use_side_hint = ("left" in matched_hints) and ("right" in matched_hints)
+
+    participants = []
+    seen_names = set()
+    if isinstance(raw_participants, list):
+        for p in raw_participants:
+            if not isinstance(p, dict):
+                continue
+            name = str(p.get("name") or "").strip()
+            if not name or name in seen_names:
+                continue
+            seen_names.add(name)
+
+            side = _normalize_side(p.get("side"))
+            sh = name_to_side_hint.get(name, "")
+
+            if use_side_hint and first_team in ("赤", "青") and sh in ("left", "right"):
+                player_team = "赤" if sh == "right" else "青"
+                side = "先攻" if player_team == first_team else "後攻"
+
+            role = _normalize_role(p.get("role"))
+            if name in name_to_role_hint:
+                role = name_to_role_hint[name]
+
+            participants.append(
+                {
+                    "name": name,
+                    "side": side,
+                    "role": role,
+                }
+            )
+
+    summary_note = str(data.get("summary_note") or "").strip()
+
+    return {
+        "winner_team": winner_team,
+        "first_team": first_team,
+        "red_remaining": red_rem,
+        "blue_remaining": blue_rem,
+        "assassin_triggered": assassin_triggered,
+        "assassin_team": assassin_team,
+        "decision_turn": decision_turn,
+        "participants": participants,
+        "summary_note": summary_note,
+    }
+
+
+def analyze_match_image(image_bytes: bytes, mime_type: str = "image/png") -> dict:
+    client = _get_client()
+    img = Image.open(io.BytesIO(image_bytes))
+    response = _generate_with_retry(client, [IMAGE_PROMPT, img])
+    data = _parse_json_response(response.text or "")
+    return _normalize_result(data)
+
+
+def analyze_result_image(image_bytes: bytes, mime_type: str = "image/png") -> dict:
+    return analyze_match_image(image_bytes, mime_type)
+
+
+def analyze_match_text(
+    page_text: str,
+    log_text: str = "",
+    ui_elements: list | None = None,
+    body_bg: str = "",
+    log_lines: list[str] | None = None,
+    structured_summary: dict | None = None,
+) -> dict:
+    client = _get_client()
+    ui_json = json.dumps(ui_elements or [], ensure_ascii=False)
+    lines_json = json.dumps(log_lines or [], ensure_ascii=False)
+    summary_json = json.dumps(structured_summary or {}, ensure_ascii=False)
+
+    combined = (
+        f"【構造サマリー】\n{summary_json}\n\n"
+        f"【背景色ヒント】\nbody_bg: {body_bg}\n\n"
+        f"【ログ行リスト】\n{lines_json}\n\n"
+        f"【ゲームログテキスト】\n{log_text}\n\n"
+        f"【画面全体テキスト】\n{page_text}\n\n"
+        f"【画面要素の位置・色情報（side_hint: left=左側/青側寄り, right=右側/赤側寄り, center=中央）】\n{ui_json}"
+    )
+
+    response = _generate_with_retry(client, [TEXT_PROMPT, combined])
+    data = _parse_json_response(response.text or "")
+    return _normalize_result(data, structured_summary=structured_summary)
