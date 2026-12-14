@@ -190,10 +190,20 @@ def _normalize_int(val: Any, default: int = 0) -> int:
     return default
 
 
-def _extract_dom_remaining(structured_summary: dict | None) -> tuple[int | None, int | None]:
-    if not isinstance(structured_summary, dict):
-        return None, None
-    candidates = structured_summary.get("remaining_count_candidates") or []
+def _extract_dom_remaining(
+    structured_summary: dict | None,
+    raw_counters: list | None = None,
+) -> tuple[int | None, int | None]:
+    candidates = []
+    if isinstance(structured_summary, dict):
+        candidates = (
+            structured_summary.get("remaining_count_candidates")
+            or structured_summary.get("card_counters")
+            or []
+        )
+    if not candidates and isinstance(raw_counters, list):
+        candidates = raw_counters
+
     red_val = None
     blue_val = None
     unassigned = []
@@ -221,7 +231,6 @@ def _extract_dom_remaining(structured_summary: dict | None) -> tuple[int | None,
                 blue_val = val
 
     return red_val, blue_val
-
 
 def _calc_remaining_from_scored(team: str, first_team: str, scored: int, fallback_rem: int) -> int:
     if scored >= 0 and first_team in ("赤", "青") and team in ("赤", "青"):
