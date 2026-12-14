@@ -322,8 +322,6 @@ def _normalize_result(data: dict, structured_summary: dict | None = None) -> dic
                 side = "先攻" if player_team == first_team else "後攻"
 
             role = _normalize_role(p.get("role"))
-            if name in name_to_role_hint:
-                role = name_to_role_hint[name]
 
             participants.append(
                 {
