@@ -280,12 +280,16 @@ def _normalize_result(
         blue_rem = max(0, raw_blue_rem)
 
     if assassin_triggered and assassin_team in ("赤", "青"):
-        winner_team = "青" if assassin_team == "赤" else "赤"
+      winner_team = "青" if assassin_team == "赤" else "赤"
     elif not assassin_triggered:
-        if red_rem == 0 and blue_rem > 0:
-            winner_team = "赤"
-        elif blue_rem == 0 and red_rem > 0:
-            winner_team = "青"
+      if red_rem == 0 and blue_rem > 0:
+        winner_team = "赤"
+      elif blue_rem == 0 and red_rem > 0:
+        winner_team = "青"
+      elif red_rem > 0 and blue_rem > 0 and winner_team in ("赤", "青"):
+        assassin_triggered = True
+        if assassin_team == "不明":
+          assassin_team = "青" if winner_team == "赤" else "赤"
 
     name_to_side_hint: dict[str, str] = {}
     if isinstance(structured_summary, dict):
