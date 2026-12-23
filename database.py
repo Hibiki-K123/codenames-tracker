@@ -654,3 +654,29 @@ def calc_summary() -> dict[str, Any]:
       "時間制限なし": untimed_summary,
   }
   return result
+
+def load_latest_capture() -> dict[str, Any] | None:
+  data = _fetch_all_from_gas()
+  cap = data.get("latest_capture")
+  return cap if isinstance(cap, dict) else None
+
+
+def load_today_matches() -> list[dict[str, Any]]:
+  data = _fetch_all_from_gas()
+  raw_today = data.get("today_matches") or []
+  if not isinstance(raw_today, list):
+    return []
+  records: list[dict[str, Any]] = []
+  for r in raw_today:
+    if not isinstance(r, dict):
+      continue
+    norm = _normalize_match_dict(r)
+    norm["source_match_id"] = _dict_val(r, ["source_match_id", "id"], None)
+    norm["added_at"] = str(_dict_val(r, ["added_at", "登録日時"], "") or "")
+    records.append(norm)
+  return records
+
+
+def save_today_matches(records: list[dict[str, Any]]) -> None:
+  _post_action("save_today_matches", {"records": records})
+
