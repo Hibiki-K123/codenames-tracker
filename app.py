@@ -14,8 +14,11 @@ from database import (
     get_all_known_player_names,
     init_db,
     insert_match,
+    load_latest_capture,
     load_matches,
     load_player_aliases,
+    load_today_matches,
+    save_today_matches,
     summarize_records,
 )
 from recognizer import analyze_match_text, analyze_result_image
@@ -57,6 +60,14 @@ def _save_today_matches_to_disk(records: list[dict]) -> None:
     pass
 
 
+def _sync_today_matches(records: list[dict]) -> None:
+  _save_today_matches_to_disk(records)
+  try:
+    save_today_matches(records)
+  except Exception:
+    pass
+
+
 def _clear_participant_widget_keys() -> None:
   keys_to_del = [
       k
@@ -89,7 +100,17 @@ def _init_form_state() -> None:
       st.session_state[k] = v
 
   if st.session_state["today_matches"] is None:
-    st.session_state["today_matches"] = _load_today_matches_from_disk()
+    disk_records = _load_today_matches_from_disk()
+    if disk_records:
+      st.session_state["today_matches"] = disk_records
+    else:
+      try:
+        gas_records = load_today_matches()
+      except Exception:
+        gas_records = []
+      st.session_state["today_matches"] = gas_records
+      if gas_records:
+        _save_today_matches_to_disk(gas_records)
 
 
 def _apply_analysis_to_state(res: dict) -> None:
@@ -144,10 +165,15 @@ def _apply_analysis_to_state(res: dict) -> None:
 
 
 def _load_latest_capture() -> dict | None:
-  if not CAPTURE_FILE.exists():
-    return None
+  if CAPTURE_FILE.exists():
+    try:
+      data = json.loads(CAPTURE_FILE.read_text(encoding="utf-8"))
+      if isinstance(data, dict):
+        return data
+    except Exception:
+      pass
   try:
-    return json.loads(CAPTURE_FILE.read_text(encoding="utf-8"))
+    return load_latest_capture()
   except Exception:
     return None
 
@@ -626,7 +652,7 @@ with right_col:
         "notes": st.session_state["notes"],
         "participants": clean_parts,
     })
-    _save_today_matches_to_disk(st.session_state["today_matches"])
+    _sync_today_matches(st.session_state["today_matches"])
     st.session_state["status_msg"] = "戦績を保存しました！"
     st.rerun()
 
@@ -648,7 +674,7 @@ with t_head_r:
       "当日分をリセット", key="btn_reset_today_summary", type="secondary"
   ):
     st.session_state["today_matches"] = []
-    _save_today_matches_to_disk([])
+    _sync_today_matches([])
     st.rerun()
 
 today_by_mode = _build_mode_summaries(
@@ -756,7 +782,11 @@ if not df.empty:
       mid = int(row["id"])
       w = row.get("勝利チーム", "不明")
       t = row.get("決着ターン", "不明")
-      tl_mark = "制限あり" if _parse_time_limit_val(row.get("時間制限あり", False)) else "制限なし"
+      tl_mark = (
+          "制限あり"
+          if _parse_time_limit_val(row.get("時間制限あり", False))
+          else "制限なし"
+      )
       n = str(row.get("メモ", ""))[:20]
       match_labels[f"#{mid}｜勝者:{w}｜ターン:{t}｜{tl_mark}｜{n}"] = mid
       row_by_id[mid] = row
@@ -789,7 +819,7 @@ if not df.empty:
             added_count += 1
 
           if added_count > 0:
-            _save_today_matches_to_disk(st.session_state["today_matches"])
+            _sync_today_matches(st.session_state["today_matches"])
             st.success(f"{added_count} 件の試合を当日分に追加しました。")
             st.rerun()
           else:
@@ -813,7 +843,7 @@ if not df.empty:
             for rec in st.session_state.get("today_matches", [])
             if rec.get("source_match_id") != target_id
         ]
-        _save_today_matches_to_disk(st.session_state["today_matches"])
+        _sync_today_matches(st.session_state["today_matches"])
 
         st.success(f"試合 #{target_id} を削除しました。")
         st.rerun()
